@@ -7,11 +7,100 @@ from cp2k_utils.Elements import ELEMENT_COLOURS
 from cp2k_utils.tools import lighten_hex_colour, style_axes
 
 
-HEADER_MATCH = re.compile(
-    r'\# Projected DOS for atomic kind (?P<element>\w+) at iteration step i = \d+, E\(Fermi\) = [ \t]* (?P<Efermi>[^\t ]+) a\.u\.')
+Ha_to_eV = 27.211386
 
-EIGENVALUE_COLUMN = 1
-DENSITY_COLUMN = 3
+# CP2K .pdos header. Two layouts are recognised:
+#
+#   CP2K <= 2025 (one header line + column line):
+#     # Projected DOS for atomic kind Hf at iteration step i = 0, E(Fermi) =  0.287 a.u.
+#     #     MO Eigenvalue [a.u.]      Occupation  s  p  d  f
+#
+#   CP2K 2026.2+ (several header lines, extra 'Total' column):
+#     # Projected DOS for atomic kind Si at iteration step i = 84
+#     # E(Fermi) =     0.233711 a.u. =     6.359590 eV
+#     # E(HOCO)  =     0.233711 a.u. =     6.359590 eV
+#     #          MO Energy[a.u.]      Occupation   Total   s   p   d
+#
+# Data columns: MO index, energy (Ha), occupation, [Total], one per orbital.
+_KIND_RE = re.compile(r'Projected DOS for atomic kind\s+(?P<kind>\S+)')
+_FERMI_RE = re.compile(r'E\(Fermi\)\s*=\s*(?P<value>[-+0-9.EeDd]+)\s*a\.u\.')
+_HOCO_RE = re.compile(r'E\(HOCO\)\s*=\s*(?P<value>[-+0-9.EeDd]+)\s*a\.u\.')
+
+
+def _au(text):
+    return float(text.replace('D', 'E').replace('d', 'e'))
+
+
+def read_pdos_file(path):
+    """
+    Read a CP2K .pdos file (old or 2026.2+ layout).
+
+    Returns a dict with
+        kind         atomic kind name from the header
+        fermi        E(Fermi) in Ha
+        hoco         E(HOCO) in Ha, or None if the file has no E(HOCO) line
+        homo         hoco if present, else fermi (Ha)
+        orbitals     orbital column names, e.g. ['s', 'p', 'd']
+        energies     MO energies (Ha), shape (n,)
+        occupations  shape (n,)
+        projections  per-orbital projections, shape (n, n_orbitals)
+                     (the 2026.2 'Total' column is not included)
+    """
+    try:
+        with open(path) as fh:
+            lines = fh.readlines()
+    except FileNotFoundError:
+        raise
+    except OSError as e:
+        raise OSError(
+            f"Could not read '{path}' ({e}). If it is an online-only OneDrive "
+            "file, OneDrive may be failing to download it for Python - check "
+            "that OneDrive is running and that automatic file downloads are "
+            "allowed for this app.") from e
+
+    header = []
+    for line in lines:
+        if not line.lstrip().startswith('#'):
+            break
+        header.append(line.strip())
+
+    first = header[0] if header else (lines[0].strip() if lines else '')
+    kind = _KIND_RE.search(first) if header else None
+    text = ' '.join(header)
+    fermi = _FERMI_RE.search(text)
+    if not kind or not fermi:
+        what = 'the file is empty' if not lines else f'first line: {first[:100]!r}'
+        raise ValueError(f"The file '{path}' does not look like a CP2K PDOS output ({what}).")
+    hoco = _HOCO_RE.search(text)
+
+    # Column names: everything after 'Occupation' on the last header line.
+    tokens = header[-1].lstrip('#').split()
+    lower = [t.lower() for t in tokens]
+    if 'occupation' not in lower:
+        raise ValueError(f"Could not find the column header line in '{path}' "
+                         f"(last header line: {header[-1][:100]!r}).")
+    names = tokens[lower.index('occupation') + 1:]
+    has_total = bool(names) and names[0].lower() == 'total'
+    orbitals = names[1:] if has_total else names
+
+    data = np.atleast_2d(np.loadtxt(lines[len(header):], comments='#'))
+    first_orb = 4 if has_total else 3
+    if data.shape[1] != first_orb + len(orbitals):
+        raise ValueError(f"'{path}': {data.shape[1]} data columns, but the header "
+                         f"names {len(names)} after Occupation ({' '.join(names)}).")
+
+    fermi_ha = _au(fermi.group('value'))
+    hoco_ha = _au(hoco.group('value')) if hoco else None
+    return {
+        'kind': kind.group('kind'),
+        'fermi': fermi_ha,
+        'hoco': hoco_ha,
+        'homo': hoco_ha if hoco_ha is not None else fermi_ha,
+        'orbitals': orbitals,
+        'energies': data[:, 1],
+        'occupations': data[:, 2],
+        'projections': data[:, first_orb:],
+    }
 
 
 
@@ -134,13 +223,14 @@ plt.rcParams['font.family'] = 'Arial'   # match the CTL plots
 
 
 def read_pdos_fermi(path):
-    """E(Fermi) in Ha from the header of a CP2K .pdos file (the HOMO for OT /
-    insulating calculations)."""
-    with open(path) as fh:
-        match = HEADER_MATCH.match(fh.readline().rstrip())
-    if not match:
-        raise ValueError(f"The file '{path}' does not look like a CP2K PDOS output.")
-    return float(match.group('Efermi'))
+    """E(Fermi) in Ha from the header of a CP2K .pdos file."""
+    return read_pdos_file(path)['fermi']
+
+
+def read_pdos_homo(path):
+    """HOMO in Ha from a CP2K .pdos header: E(HOCO) where the file has it
+    (CP2K 2026.2+), otherwise E(Fermi) (the HOMO for OT / insulating runs)."""
+    return read_pdos_file(path)['homo']
 
 
 class PDOSPlotter:
@@ -149,12 +239,14 @@ class PDOSPlotter:
     -----------
     ref_energy : None | float | str
         What is placed at 0 eV on the x axis.
-          None  - this calculation's own HOMO (the E(Fermi) in its PDOS headers).
+          None  - this calculation's own HOMO (E(HOCO) in its PDOS headers,
+                  or E(Fermi) for files from CP2K before 2026.2).
           float - an absolute eigenvalue in Ha, e.g. the VBM of the pristine
                   cell, so PDOS of different defects / charge states share one
                   axis and can be compared directly.
-          str   - path to a .pdos file of the pristine cell; its header
-                  E(Fermi) is used as the reference.
+          str   - path to a .pdos file of the pristine cell; its HOMO is
+                  used as the reference: E(HOCO) if the file has one
+                  (CP2K 2026.2+), otherwise E(Fermi).
     homo_line : bool
         Dashed vertical line at this calculation's HOMO (on the shifted axis).
     vbm : float | None
@@ -184,7 +276,7 @@ class PDOSPlotter:
                  legend_fontsize=20, orbital_colours=None, ref_energy=None, homo_line=True,
                  labelpad=20, linewidth=2, save_format=None, dpi=None):
         if isinstance(ref_energy, str):
-            ref_energy = read_pdos_fermi(ref_energy)
+            ref_energy = read_pdos_homo(ref_energy)
         self.ref_energy = ref_energy
         self.elements = [ElementPDOS(name, i + 1, spin, sigma, ref_energy)
                          for i, name in enumerate(elements)]
@@ -227,7 +319,7 @@ class PDOSPlotter:
     @property
     def homo_position(self):
         """This calculation's HOMO on the plotted axis (eV)."""
-        return (self._get_efermi() - self.zero_energy) * 27.211386
+        return (self._get_efermi() - self.zero_energy) * Ha_to_eV
 
     def _finish_axes(self, ax, ymax):
         ax.set_xlim(self.xmin, self.xmax)
@@ -305,19 +397,13 @@ class PDOSPlotter:
         return figs
 
     def _get_efermi(self):
-        # Fermi energy (Hartree) from the PDOS header, matching the
-        # reference smeared_pdos uses to shift the DOS x-axis to 0.
+        # HOMO (Ha) from the PDOS headers - E(HOCO) if present, else E(Fermi) -
+        # matching the default reference smeared_pdos uses to shift the x-axis.
         el = self.elements[0]
         files = [el.alpha_file]
         if self.spin and el.beta_file:
             files.append(el.beta_file)
-
-        efermi = -1000.0
-        for path in files:
-            with open(path) as fh:
-                match = HEADER_MATCH.match(fh.readline().rstrip())
-                efermi = max(efermi, float(match.group('Efermi')))
-        return efermi
+        return max(read_pdos_homo(path) for path in files)
 
     def plot_total(self, show=True):
         """Total DOS of each element on one figure. Saved as `output`. Returns (fig, ax)."""
@@ -341,7 +427,6 @@ class PDOSPlotter:
         ymax = self._plot_totals(ax)
         self._finish_axes(ax, ymax)
 
-        Ha_to_eV = 27.211386
         zero = self.zero_energy
 
         def read_ipr(path):
@@ -382,41 +467,24 @@ class PDOSPlotter:
 
 
 
-HEADER_MATCH = re.compile(
-    r'\# Projected DOS for atomic kind (?P<element>\w+) at iteration step i = \d+, E\(Fermi\) = [ \t]* (?P<Efermi>[^\t ]+) a\.u\.')
-
-EIGENVALUE_COLUMN = 1
-DENSITY_COLUMN = 3
 
 
 def smeared_pdos(pdosfilenames, sigma=0.02, de=0.001, scale=1, total_sum=False, no_header=False,
                  output=None, ref_energy=None):
     """
     Gaussian-smeared PDOS. Energies are returned in eV relative to
-    `ref_energy` (Ha) if given, otherwise to the highest E(Fermi) in the file
-    headers.
+    `ref_energy` (Ha) if given, otherwise to the highest HOMO in the file
+    headers (E(HOCO) where present, else E(Fermi)). Reads both the old and the
+    CP2K 2026.2+ .pdos layouts; the 2026.2 'Total' column is not included.
     """
-    alldata = []
-    orb_headers = []
-    efermi = -1000
-
-    for pdosfilename in pdosfilenames:
-        with open(pdosfilename, 'r') as fhandle:
-            match = HEADER_MATCH.match(fhandle.readline().rstrip())
-            if not match:
-                raise ValueError(f"The file '{pdosfilename}' does not look like a CP2K PDOS output.")
-            fermi = float(match.group('Efermi'))
-            header = fhandle.readline().rstrip().split()[1:]
-            header[1:3] = [' '.join(header[1:3])]
-            data = np.loadtxt(fhandle)
-        alldata.append(data)
-        orb_headers += header[DENSITY_COLUMN:]
-        efermi = max(efermi, fermi)
+    files = [read_pdos_file(f) for f in pdosfilenames]
+    orb_headers = [o for f in files for o in f['orbitals']]
+    efermi = max(f['homo'] for f in files)
 
     margin = 10 * sigma
-    emin = min(np.min(data[:, EIGENVALUE_COLUMN]) for data in alldata) - margin
-    emax = max(np.max(data[:, EIGENVALUE_COLUMN]) for data in alldata) + margin
-    ncols = sum(data.shape[1] - DENSITY_COLUMN for data in alldata)
+    emin = min(np.min(f['energies']) for f in files) - margin
+    emax = max(np.max(f['energies']) for f in files) + margin
+    ncols = len(orb_headers)
     nmesh = int((emax - emin) / de) + 1
     xmesh = np.linspace(emin, emax, nmesh)
     ymesh = np.zeros((nmesh, ncols))
@@ -424,11 +492,11 @@ def smeared_pdos(pdosfilenames, sigma=0.02, de=0.001, scale=1, total_sum=False, 
     fact = de / (sigma * np.sqrt(2.0 * np.pi))
 
     coloffset = 0
-    for data in alldata:
-        ncol = data.shape[1] - DENSITY_COLUMN
+    for f in files:
+        ncol = f['projections'].shape[1]
         for idx in range(nmesh):
-            func = np.exp(-(xmesh[idx] - data[:, EIGENVALUE_COLUMN]) ** 2 / (2.0 * sigma ** 2)) * fact
-            ymesh[idx, coloffset:(coloffset + ncol)] = func.dot(data[:, DENSITY_COLUMN:])
+            func = np.exp(-(xmesh[idx] - f['energies']) ** 2 / (2.0 * sigma ** 2)) * fact
+            ymesh[idx, coloffset:(coloffset + ncol)] = func.dot(f['projections'])
         coloffset += ncol
 
     if total_sum:
@@ -437,7 +505,7 @@ def smeared_pdos(pdosfilenames, sigma=0.02, de=0.001, scale=1, total_sum=False, 
         print(("{:16.8f}" * ncols).format(*finalsum))
 
     xmesh -= efermi if ref_energy is None else ref_energy
-    xmesh *= 27.211384
+    xmesh *= Ha_to_eV
     ymesh *= scale
 
     result = []
